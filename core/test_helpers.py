@@ -17,6 +17,7 @@ from  uuid import uuid4
 import json
 import datetime
 from core.utils import collect_all_gql_permissions, set_current_user
+from functools import lru_cache
 
 def create_test_officer(valid=True, custom_props={}, villages = []):
 
@@ -160,6 +161,41 @@ def compare_dicts(dict1, dict2):
 def AssertMutation(test_obj,mutation_uuid, token ):
     return openIMISGraphQLTestCase().get_mutation_result(mutation_uuid, token)
 
+def resolve_perm_right_ids(perm_names):
+    """Resolve DEFAULT_CFG permission names to integer right IDs."""
+    permissions_dict = collect_all_gql_permissions()
+    flat_perms = {}
+    for app_perms in permissions_dict.values():
+        for perm_name, perm_ids in app_perms.items():
+            flat_perms[perm_name] = perm_ids
+
+    right_ids = []
+    for perm_name in perm_names:
+        if perm_name not in flat_perms:
+            raise Exception(f"Permission {perm_name} not found")
+        right_ids.extend(int(pid) for pid in flat_perms[perm_name])
+    return list(set(right_ids))
+
+def _sync_role_rights(role, right_ids):
+    existing = set(
+        RoleRight.objects.filter(role=role, *RoleRight.filter_validity()).values_list(
+            "right_id", flat=True
+        )
+    )
+    desired = set(int(rid) for rid in right_ids)
+    if existing == desired:
+        return
+    RoleRight.objects.filter(role=role).delete()
+    now = datetime.datetime.now()
+    for right_id in desired:
+        RoleRight.objects.create(
+            role=role,
+            right_id=right_id,
+            audit_user_id=-1,
+            validity_from=now,
+        )
+    cache.clear()
+
 def create_test_role(perm_names=[], name=None, is_system=0, is_blocked=False, custom_props=None):
     """
     Create a test role with permissions specified by name as they appear in the module DEFAULT config.
@@ -182,29 +218,13 @@ def create_test_role(perm_names=[], name=None, is_system=0, is_blocked=False, cu
     if name is None:
         name = "TestRole"
 
-    # Check if role already exists by name
     existing_role = Role.objects.filter(name=name, *Role.filter_validity()).first()
     if existing_role:
+        if perm_names:
+            _sync_role_rights(existing_role, resolve_perm_right_ids(perm_names))
         return existing_role
 
-    # Collect all permissions from DEFAULT configs
-    permissions_dict = collect_all_gql_permissions()
-
-    # Flatten permission IDs for the given names
-    flat_perms = {}
-    for app_perms in permissions_dict.values():
-        for perm_name, perm_ids in app_perms.items():
-            flat_perms[perm_name] = perm_ids
-
-    right_ids = []
-    for perm_name in perm_names:
-        if perm_name not in flat_perms:
-            raise Exception(f"Permission {perm_name} not found")
-        right_ids.extend(flat_perms[perm_name])
-
-    # Remove duplicates
-    right_ids = list(set(right_ids))
-    # Create the role
+    right_ids = resolve_perm_right_ids(perm_names) if perm_names else []
     role_data = {
         "name": name,
         "is_system": is_system,
@@ -216,17 +236,38 @@ def create_test_role(perm_names=[], name=None, is_system=0, is_blocked=False, cu
 
     role = Role.objects.create(**role_data)
     cache.clear()
-    RoleRight.objects.filter(role=role).delete()
-    # Create role rights
-    for right_id in right_ids:
-        RoleRight.objects.create(
-            role=role,
-            right_id=right_id,
-            audit_user_id=-1,
-            validity_from=datetime.datetime.now(),
-        )
-
+    _sync_role_rights(role, right_ids)
     return role
+
+ADMIN_ROLE_NAME = "IMIS Administrator"
+
+def create_admin_role(name=ADMIN_ROLE_NAME, is_system=0, is_blocked=False, custom_props=None):
+    """The administrator role, carrying every right the modules declare.
+
+    It used to be created with no right at all and IsSystem=64, which was
+    enough: that label alone made its holders superusers. It no longer does,
+    so the role now declares what a seeded administrator role holds - the
+    rights are what grants the access, as for any other role.
+    """
+    return create_test_role(
+        list(all_declared_perm_names()),
+        name=name,
+        is_system=Role.IMIS_ADMINISTRATOR,
+        is_blocked=is_blocked,
+        custom_props=custom_props,
+    )
+
+@lru_cache(maxsize=1)
+def all_declared_perm_names():
+    """Every ``*_perms`` name the installed modules declare.
+
+    Cached: the declarations are fixed once every ``AppConfig.ready()`` has
+    run, and this is on the path of every test user the helpers build.
+    """
+    names = set()
+    for app_perms in collect_all_gql_permissions().values():
+        names.update(app_perms)
+    return tuple(sorted(names))
 
 def create_medical_officer_role():
     """
