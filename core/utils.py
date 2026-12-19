@@ -9,14 +9,16 @@ import core
 import ast
 import graphene
 from django.db import models
+from django.apps import AppConfig
 from django.conf import settings
 from django.http import FileResponse
-from django.db.models import Q, ForeignKey
+from django.db.models import Q, ForeignKey, ManyToOneRel,ManyToManyRel, ManyToManyField
 import logging
 from django.apps import apps
-from django.core.exceptions import PermissionDenied, FieldDoesNotExist
+from django.core.exceptions import PermissionDenied, ValidationError, FieldDoesNotExist
 from django.core.files.storage import default_storage
 from django.core.cache import caches
+from functools import lru_cache
 import threading
 from functools import lru_cache
 
@@ -304,7 +306,6 @@ class CachedManager(models.Manager):
                     cached_instance._state.adding = False  # Mark as not new (DB-loaded simulation)
                     if hasattr(cached_instance, '_state'):
                         cached_instance._state.db = 'default'  # Optional: Set DB alias if needed
-
                     for fk in self.CACHED_FK:
                         get_cached_foreign_key(cached_instance, fk)
                     logger.debug("Cache hit for key: %s", cache_key)
@@ -392,7 +393,6 @@ class CachedManager(models.Manager):
         if uncached_values:
             db_filter = {f"{field}__in": uncached_values}
             db_qs = super().filter(**db_filter)
-
             db_instances = list(db_qs)
             for instance in db_instances:
                 instance.update_cache()
@@ -440,7 +440,6 @@ def get_cached_foreign_key(instance, fk_field_name):
     Returns:
         The cached related object or None if not in cache or invalid.
     """
-
     logger.debug("get_cached_foreign_key called: instance=%s, fk_field_name=%s", instance, fk_field_name)
     # do nothing if exists already
     # if getattr(instance, fk_field_name, None) is not None:
@@ -451,12 +450,12 @@ def get_cached_foreign_key(instance, fk_field_name):
     except FieldDoesNotExist:
         logger.error("Field %s does not exist on model %s", fk_field_name, instance._meta.model_name)
         return None
-
+    
     # Verify it's a ForeignKey
     if not isinstance(field, ForeignKey):
         logger.error("Field %s on model %s is not a ForeignKey", fk_field_name, instance._meta.model_name)
         return None
-
+    
     # Get the ForeignKey value (e.g., i_user_id)
     fk_value = getattr(instance, field.attname)  # attname is the column name (e.g., i_user_id)
     if fk_value is None:
@@ -498,7 +497,7 @@ class CachedModelMixin:
                 if self.pk != getattr(self, f, self.pk):
                     cache.set(get_cache_key(self.__class__, getattr(self, f)), self.pk, timeout=settings.CACHE_OBJECT_TTL)
             logger.debug("Saved and cached instance: %s", self)
-
+        
     def delete_cache(self):
         """
         Deletes the cache entry for this object.
@@ -702,12 +701,19 @@ class ConfigUtilMixin:
             logger.error(f'Failed to configure function "%s" as "%s.%s": %s',
                          path, cls.__name__, function_name, str(e))
 
+def clear_cache(instance):
+    cache.delete(get_cache_key(instance.__class__, instance.pk))
 
 def get_cache_key(model, id):
     return f"cs_{model.__name__}_{id}"
 
 @lru_cache(maxsize=1)
 def collect_all_gql_permissions():
+    """
+    Collect all GQL permission codes from Django app configs into a dict structure:
+    {app: {perm_name: [perm_ids]}}.
+    Scans for attributes in DEFAULT_CFG or DEFAULT_CONFIG ending with '_perms' that are lists.
+    """
     excluded_apps = [
         "health_check.cache",
         "health_check",
@@ -720,25 +726,30 @@ def collect_all_gql_permissions():
         "channels",
         "graphql_jwt.refresh_token.apps.RefreshTokenConfig",
     ]
-
-    from django.apps import apps as django_apps
+    all_apps = [
+        app
+        for app in settings.INSTALLED_APPS
+        if not app.startswith("django") and app not in excluded_apps
+    ]
 
     permissions_dict = {}
-    for app_config in django_apps.get_app_configs():
-        app = app_config.name
-        if app.startswith("django") or app in excluded_apps:
+    for app in all_apps:
+        try:
+            app_module = __import__(f"{app}.apps")
+            config_dict = None
+            if hasattr(app_module.apps, "DEFAULT_CFG"):
+                config_dict = flatten_dict(app_module.apps.DEFAULT_CFG)
+            elif hasattr(app_module.apps, "DEFAULT_CONFIG"):
+                config_dict = flatten_dict(app_module.apps.DEFAULT_CONFIG)
+
+            if config_dict:
+                app_perms = {}
+                for key, value in config_dict.items():
+                    if key.endswith("_perms") and isinstance(value, list):
+                        app_perms[key] = [str(perm) for perm in value]
+                if app_perms:  # Only add apps with permissions
+                    permissions_dict[app] = app_perms
+        except (ImportError, AttributeError):
             continue
-        app_perms = {}
-        for attr in dir(app_config):
-            if not attr.endswith("_perms"):
-                continue
-            try:
-                value = getattr(app_config, attr)
-            except Exception:
-                continue
-            if isinstance(value, (list, tuple)):
-                app_perms[attr] = [str(perm) for perm in value]
-        if app_perms:
-            permissions_dict[app] = app_perms
 
     return permissions_dict

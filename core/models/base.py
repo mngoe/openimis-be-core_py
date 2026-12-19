@@ -96,8 +96,7 @@ class ModuleConfiguration(UUIDModel):
                 db_configuration = qs._cfg
                 result = {**default, **db_configuration}
             else:
-                logger.info("No %s configuration, using default!" % module)
-                print("No %s configuration, using default!" % module)
+                logger.info("No %s configuration, using default!", module)
                 result = default
 
             # 2. Set data inside cache
@@ -178,4 +177,3 @@ def resolve_id_reference(instance, data):
                 v = py_datetime.strptime(date_string, "%Y-%m-%d")
             out[k]=v
     return out
-

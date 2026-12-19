@@ -275,6 +275,10 @@ class InteractiveUser(VersionedModel):
                 return hf_model.objects.filter(pk=self.health_facility_id).first()
         return None
 
+    # @property
+    # def is_officer(self):
+    #     return Officer.objects.filter(
+    #         code=self.username, has_login=True, validity_to__isnull=True).exists()
     @property
     def is_officer(self):
         cache_name = f"user_eo_{self.login_name}"
@@ -288,6 +292,17 @@ class InteractiveUser(VersionedModel):
             cache.set(cache_name, is_officer, None)
         return is_officer
 
+    # @property
+    # def is_claim_admin(self):
+    #     # Unlike Officer ClaimAdmin model was moved to the claim module,
+    #     # and it's not granted that the module is installed.
+    #     if 'claim' in sys.modules:
+    #         from claim.models import ClaimAdmin
+    #         return ClaimAdmin.objects.filter(
+    #             code=self.username, has_login=True, validity_to__isnull=True).exists()
+    #     else:
+    #         return False
+    
     @property
     def is_claim_admin(self):
         # Unlike Officer ClaimAdmin model was moved to the claim module,
@@ -397,6 +412,7 @@ class User(UUIDModel, PermissionsMixin, UUIDVersionedModel):
 
     objects = UserManager()
 
+
     def check_password(self, *args, **kwargs):
         if self._u:
             return self._u.check_password( *args, **kwargs)
@@ -418,7 +434,7 @@ class User(UUIDModel, PermissionsMixin, UUIDVersionedModel):
 
     @property
     def language(self):
-        return self._u.langage if self._u else None 
+        return self._u.langage if self._u else None
 
     def has_perms(self, perm_list, obj=None):
         if self.is_imis_admin:
@@ -536,7 +552,7 @@ class User(UUIDModel, PermissionsMixin, UUIDVersionedModel):
             return self.__dict__[name]
         else:
             raise AttributeError(f"User has no attribute {name}")
-
+        
     def __call__(self, *args, **kwargs):
         # if not self._u:
         #     raise ValueError('wrapper has not been initialised')
@@ -689,8 +705,6 @@ class Officer(VersionedModel, ExtendableModel):
         managed = True
         db_table = 'tblOfficer'
 
-    
-
 def _get_default_expire_date():
     return py_datetime.now() + timedelta(days=1)
 
@@ -698,4 +712,3 @@ def _get_default_expire_date():
 def _query_export_path(instance, filename):
     # file will be uploaded to MEDIA_ROOT/user_<id>/<filename>
     return F'query_exports/user_{instance.user.uuid}/{filename}'
-
