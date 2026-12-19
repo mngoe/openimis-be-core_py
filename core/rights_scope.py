@@ -27,10 +27,88 @@ import re
 
 logger = logging.getLogger(__name__)
 
+# A sub-resource of a sub-resource is fine; a cycle is not.
+_MAX_PARENT_DEPTH = 5
+
+# HTTP verb -> action, for the REST and FHIR layers. PUT and PATCH are both an update.
+VERB_ACTIONS = {
+    "GET": "query",
+    "HEAD": "query",
+    "OPTIONS": "query",
+    "POST": "create",
+    "PUT": "update",
+    "PATCH": "update",
+    "DELETE": "delete",
+}
+
 
 def _model_label(model):
     return f"{model._meta.app_label}.{model._meta.model_name}"
 
+
+def scope_parent_of(model):
+    """The model named by this model's ``scope_parent``, or None."""
+    field_name = getattr(model, "scope_parent", None)
+    if not field_name:
+        return None
+    try:
+        return model._meta.get_field(field_name).related_model
+    except Exception:
+        logger.error(
+            "%s declares scope_parent=%r, which is not a relation on it",
+            _model_label(model), field_name,
+        )
+        return None
+
+
+def model_rights(model, action):
+    """
+    The right list for `action` on `model`, or None when nothing declares one.
+
+    None is not "allowed": it means no rule exists and the caller must fail closed. An
+    empty list is a declared-but-empty right, which ``has_perms`` treats as granted to
+    everyone - honoured, because that is has_perms' contract, but warned about.
+    """
+    current, depth = model, 0
+    while current is not None and depth <= _MAX_PARENT_DEPTH:
+        getter = getattr(current, "get_rights", None)
+        if callable(getter):
+            try:
+                rights = getter(action)
+            except Exception:
+                logger.exception(
+                    "%s.get_rights(%r) raised - treating as undeclared",
+                    _model_label(current), action,
+                )
+                rights = None
+            if rights is not None:
+                rights = list(rights)
+                if not rights:
+                    logger.warning(
+                        "%s.get_rights(%r) is an empty right list - `has_perms` treats "
+                        "that as granted to everyone",
+                        _model_label(current), action,
+                    )
+                return rights
+        current = scope_parent_of(current)
+        depth += 1
+    if depth > _MAX_PARENT_DEPTH:
+        logger.error(
+            "scope_parent chain from %s is too deep or circular", _model_label(model)
+        )
+    return None
+
+
+def has_model_right(user, model, action):
+    """Whether `user` may perform `action` on `model`. Fails closed when undeclared."""
+    rights = model_rights(model, action)
+    if rights is None:
+        logger.error(
+            "no right declared for %s.%s and no scope_parent provides one - denying",
+            _model_label(model), action,
+        )
+        return False
+    return user.has_perms(rights)
 
 # --- secret field names (inlined from develop's core.mutation_log_secrets) ------------
 #
@@ -64,6 +142,7 @@ def is_secret_key(key):
 
 FIELD_PATH_INVALID = "invalid"
 FIELD_PATH_SECRET = "secret"
+FIELD_PATH_UNAUTHORIZED = "unauthorized"
 
 _JSON_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -137,6 +216,28 @@ def field_path_relations(model, path):
     return crossed
 
 
+def field_path_refusal(user, model, path):
+    """
+    Why `user` may not read `path` from rows of `model`, or None when it may.
+
+    `FIELD_PATH_INVALID` / `FIELD_PATH_SECRET`: see `field_path_relations`.
+    `FIELD_PATH_UNAUTHORIZED`: a crossed relation leads to a model whose ``query`` right
+    the user does not hold, or which declares none (`has_model_right` fails closed).
+    The root model itself is not checked: its rows are scoped by the caller.
+    """
+    try:
+        crossed = field_path_relations(model, path)
+    except FieldPathRefused as refused:
+        return refused.reason
+    for related_model in crossed:
+        if not has_model_right(user, related_model, "query"):
+            return FIELD_PATH_UNAUTHORIZED
+    return None
+
+def authorized_field_path(user, model, path):
+    """Whether `user` may read the ``__``-separated `path` from rows of `model`."""
+    return field_path_refusal(user, model, path) is None
+
 def refuse_unsafe_field_paths(model, paths):
     """
     The `paths` that may be read from rows of `model`, in request order.
@@ -159,6 +260,28 @@ def refuse_unsafe_field_paths(model, paths):
             )
         else:
             allowed.append(path)
+    if paths and not allowed:
+        raise PermissionError("None of the requested columns may be read")
+    return allowed
+
+def authorized_field_paths(user, model, paths):
+    """
+    The `paths` `user` may read from rows of `model`, in request order.
+
+    Each refused path is dropped and logged. When paths were requested and none is
+    left, PermissionError: a caller passing an empty list to ``values_list()`` would get
+    every column of the model instead.
+    """
+    allowed = []
+    for path in paths:
+        refusal = field_path_refusal(user, model, path)
+        if refusal is None:
+            allowed.append(path)
+        else:
+            logger.warning(
+                "%s: field path %r refused (%s) for user %s",
+                _model_label(model), path, refusal, getattr(user, "id", None),
+            )
     if paths and not allowed:
         raise PermissionError("None of the requested columns may be read")
     return allowed
