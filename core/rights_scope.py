@@ -20,6 +20,48 @@ that layer would deny every relation-crossing column and break all exports.
 Function and variable names are kept identical to ``develop`` so a later reconciliation
 with the full module is trivial. ``is_secret_key`` and ``SECRET_KEY_HINTS`` are inlined
 from ``core.mutation_log_secrets`` (absent on this branch); keep the hint list identical.
+
+Which rights an action on a model requires - declared once, on the model.
+
+Round 1 gave every model one definition of *which rows* a user may see:
+``Model.get_queryset(queryset, user)``, reached from GraphQL through
+``ScopedQuerysetMixin`` and from REST/FHIR by the viewsets calling it directly. This is
+the same arrangement for *which actions* a user may perform.
+
+A model answers for its own rights::
+
+    class Contract(HistoryModel):
+        @classmethod
+        def get_rights(cls, action):
+            from contract.apps import ContractConfig
+            return {
+                "query": ContractConfig.gql_query_contract_perms,
+                "create": ContractConfig.gql_mutation_create_contract_perms,
+                "update": ContractConfig.gql_mutation_update_contract_perms,
+                "delete": ContractConfig.gql_mutation_delete_contract_perms,
+            }.get(action)
+
+Read the config *inside* the method, never at import time: ``_perms`` keys are only
+populated in ``AppConfig.ready()``, so a module-level snapshot captures the empty
+placeholder - and an empty right list is granted to everyone by ``has_perms``. Being a
+method is what makes this safe, and it is why FHIR can share it: one definition, read at
+the moment of the check, whichever API is asking.
+
+A sub-resource names the foreign key that owns it and inherits that object's rights::
+
+    class ContractDetails(HistoryModel):
+        contract = models.ForeignKey(Contract, ...)
+        scope_parent = "contract"
+
+Editing a line of a contract is editing that contract, so it takes the contract's right
+rather than one of its own. The parent is declared rather than inferred because it
+cannot be guessed: ``ContractDetails`` has three foreign keys (contract, insuree,
+contribution_plan_bundle) and only one of them is the owner.
+
+Actions are named ``query`` / ``create`` / ``update`` / ``delete`` - the vocabulary
+django uses for model permissions - plus whatever business actions a model wants to add.
+A model that returns None for an action simply has no rule for it, and the lookup
+continues to its scope parent.
 """
 
 import logging
@@ -116,6 +158,29 @@ def has_model_right(user, model, action):
 # `user_password` are all covered by "password". The list is deliberately broad - a false
 # positive only drops a column from an export, it never leaks one.
 
+
+# --- client-supplied export/dedup field paths (OP-3353, CVE-2026-82491) ---------------
+#
+# Exports and the deduplication summary take column paths from the client (``a__b__c``)
+# and hand them to ``.values()`` / ``.values_list()``. The root rows are scoped by the
+# list resolver, but a path can follow any foreign key to any model, so without a check a
+# column such as ``user_created__i_user__password`` puts a password hash - or
+# ``private_key``, a signing salt - into the exported file.
+#
+# This is the rights-INDEPENDENT half of the OP-3353 fix on develop / release/26.10: a
+# path that names a secret field, an unknown field, a reverse/many-to-many relation, a
+# lookup after a concrete field, or a bad JSON key is refused whatever the caller's
+# rights. The per-relation query-right check (CVE-2026-82492 defence-in-depth) uses the
+# ``model_rights`` / ``has_model_right`` helpers above once models declare ``get_rights``;
+# it is deliberately NOT wired into the export here, because no model declares
+# ``get_rights`` on this branch yet and it would deny every relation-crossing column.
+#
+# ``is_secret_key`` / ``SECRET_KEY_HINTS`` are inlined from develop's
+# ``core.mutation_log_secrets`` (absent on this branch); keep the hint list identical.
+
+# Matched lowercased, by substring: `password`, `old_password`, `newPassword` and
+# `user_password` are all covered by "password". The list is deliberately broad - a false
+# positive only drops a column from an export, it never leaks one.
 SECRET_KEY_HINTS = (
     "password",
     "passwd",
@@ -247,7 +312,7 @@ def refuse_unsafe_field_paths(model, paths):
     an empty list to ``values_list()`` would otherwise get every column of the model.
 
     This mirrors the tail of develop's ``authorized_field_paths`` with the per-relation
-    query-right loop removed (see the module docstring).
+    query-right loop removed (see the section comment above).
     """
     allowed = []
     for path in paths:
