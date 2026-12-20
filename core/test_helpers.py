@@ -1,5 +1,13 @@
-from core.models import Officer, InteractiveUser, User, TechnicalUser, filter_validity
-from core.models import Role, RoleRight, UserBusinessAccess, Language
+from core.models import (
+    Officer,
+    InteractiveUser,
+    User,
+    TechnicalUser,
+    filter_validity,
+    Role,
+    RoleRight,
+    UserBusinessAccess
+)
 from core.utils import collect_all_gql_permissions, set_current_user  # noqa: F401 (dev-csu)
 from django.core.cache import cache
 import datetime
@@ -92,21 +100,6 @@ def get_or_create_test_admin_role(name="TestIMISAdmin"):
 def create_imis_admin_role():
     """Same name as the 26.10 helper; the administrator role is found or created."""
     return get_or_create_test_admin_role()
-
-
-def resolve_perm_right_ids(perm_names):
-    """The integer right ids behind permission names as declared in the modules' DEFAULT_CFG."""
-
-    flat_perms = {}
-    for app_perms in collect_all_gql_permissions().values():
-        flat_perms.update(app_perms)
-    right_ids = set()
-    for perm_name in perm_names:
-        if perm_name not in flat_perms:
-            raise Exception(f"Permission {perm_name} not found")
-        right_ids.update(int(pid) for pid in flat_perms[perm_name])
-    return sorted(right_ids)
-
 
 def _sync_role_rights(role, right_ids):
     """Make the role's global rights (uba=False) exactly `right_ids`; its UBA rights are left alone."""
@@ -344,23 +337,15 @@ def resolve_perm_right_ids(perm_names):
     return list(set(right_ids))
 
 def _sync_role_rights(role, right_ids):
-    existing = set(
-        RoleRight.objects.filter(role=role, *RoleRight.filter_validity()).values_list(
-            "right_id", flat=True
-        )
-    )
-    desired = set(int(rid) for rid in right_ids)
-    if existing == desired:
+    """Make the role's global rights (uba=False) exactly `right_ids`; its UBA rights are left alone."""
+
+    current = RoleRight.objects.filter(role=role, uba=False, validity_to__isnull=True)
+    if set(current.values_list("right_id", flat=True)) == set(right_ids):
         return
-    RoleRight.objects.filter(role=role).delete()
-    now = datetime.datetime.now()
-    for right_id in desired:
-        RoleRight.objects.create(
-            role=role,
-            right_id=right_id,
-            audit_user_id=-1,
-            validity_from=now,
-        )
+    current.delete()
+    for right_id in right_ids:
+        RoleRight.objects.create(role=role, right_id=right_id, uba=False, audit_user_id=-1)
+    # the rights of a user are cached
     cache.clear()
 
 # ---------------------------------------------------------------------------------------
