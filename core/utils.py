@@ -19,14 +19,9 @@ import threading
 from django.apps import apps
 from django.core.cache import caches
 from functools import lru_cache
-<<<<<<< HEAD
-import threading
-from functools import lru_cache
-=======
 from django.core.exceptions import FieldDoesNotExist, PermissionDenied, ValidationError
 from django.core.files.storage import default_storage
 from uuid6 import uuid7 as uuidv7  # noqa: F401
->>>>>>> origin/test-csu
 
 logger = logging.getLogger(__file__)
 
