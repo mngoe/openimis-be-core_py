@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 cache = caches["default"]
 
-
 class HistoryModelManager(CachedManager):
     """
         Custom manager that allows querying HistoryModel by uuid
@@ -31,6 +30,7 @@ class HistoryModelManager(CachedManager):
 
     def get_queryset(self):
         return super().get_queryset().annotate(uuid=F('id'))
+    
 
     def filter(self, *args, **kwargs):
         # Check if 'uuid' is in kwargs, and if so, rename it to 'id'
@@ -38,14 +38,13 @@ class HistoryModelManager(CachedManager):
             kwargs['id'] = kwargs.pop('uuid')
         # Call the parent class's filter method with the modified kwargs
         return super().filter(*args, **kwargs)
-
+    
     def get(self, *args, **kwargs):
         # Check if 'uuid' is in kwargs, and if so, rename it to 'id'
         if 'uuid' in kwargs:
             kwargs['id'] = kwargs.pop('uuid')
         # Call the parent class's filter method with the modified kwargs
         return super().get(*args, **kwargs) 
-
 
 class HistoryModel(DirtyFieldsMixin, CachedModelMixin, models.Model):
     id = models.UUIDField(primary_key=True, db_column="UUID", default=None, editable=False)
@@ -77,7 +76,7 @@ class HistoryModel(DirtyFieldsMixin, CachedModelMixin, models.Model):
 
     def save_history(self):
         pass
-
+    
     def update(self, *args, user=None, username=None, save=True, **kwargs):
         """
         Overrides the default update to update the cache after saving the instance.
@@ -90,7 +89,7 @@ class HistoryModel(DirtyFieldsMixin, CachedModelMixin, models.Model):
         if save:
             self.save(*args, user=user, username=user, **kwargs)
         return self
-
+        
     def save(self, *args, user=None, username=None, **kwargs):
         # get the user data so as to assign later his uuid id in fields user_updated etc
         if not user:
@@ -164,6 +163,7 @@ class HistoryModel(DirtyFieldsMixin, CachedModelMixin, models.Model):
         else:
             raise ValidationError(
                 'Record has not be deactivating, the object is different and must be updated before deactivating')
+        
 
     def copy(self, exclude_fields=['id', 'uuid']):
         """
