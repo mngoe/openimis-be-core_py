@@ -8,6 +8,33 @@ from django.db import migrations, models
 import core.migration_guards
 import core.utils
 
+def remove_duplicate_role_rights(apps, schema_editor):
+    RoleRight = apps.get_model('core', 'RoleRight')
+    db = schema_editor.connection.alias
+
+    duplicates = (
+        RoleRight.objects.using(db)
+        .filter(validity_to__isnull=True)
+        .values('role_id', 'right_id', 'uba')
+        .annotate(total=models.Count('id'))
+        .filter(total__gt=1)
+    )
+
+    for duplicate in duplicates.iterator():
+        records = (
+            RoleRight.objects.using(db)
+            .filter(
+                role_id=duplicate['role_id'],
+                right_id=duplicate['right_id'],
+                uba=duplicate['uba'],
+                validity_to__isnull=True,
+            )
+            .order_by('id')
+        )
+
+        # Conserver un enregistrement et supprimer les autres.
+        keep = records.first()
+        records.exclude(pk=keep.pk).delete()
 
 class Migration(migrations.Migration):
 
@@ -17,6 +44,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(remove_duplicate_role_rights),
         # The column may already exist: core.migration_guards adds it before any
         # migration runs, as other modules' right migrations need it earlier.
         migrations.SeparateDatabaseAndState(
