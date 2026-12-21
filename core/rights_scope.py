@@ -1,4 +1,27 @@
-"""Which rights an action on a model requires - declared once, on the model.
+"""Which client-supplied export/dedup column paths may be read - the refusals.
+
+OP-3353 / CVE-2026-82491, CVE-2026-82492: exports and the deduplication summary take
+column paths from the client (``a__b__c``) and hand them to ``.values()`` /
+``.values_list()``. The root rows are scoped by the list resolver, but a path can follow
+any foreign key to any model, so without a check a column such as
+``user_created__i_user__password`` puts a password hash - or ``private_key``, a JWT
+signing salt - into the exported file.
+
+This is a *faithful reduced* backport of ``core.rights_scope`` as it was merged on
+``develop`` / ``release/26.10`` (OP-3353). It ships only the **rights-independent**
+refusals that close CVE-2026-82491: a path that names a secret field, an unknown field,
+a reverse or many-to-many relation, a lookup/transform after a concrete field, or a bad
+JSON key is refused whatever the caller's rights. The per-relation query-right check
+(``model_rights`` / ``has_model_right`` / ``Model.get_rights``, the CVE-2026-82492
+defence-in-depth) lands with the rights-scope refactor on ``develop`` / ``release/26.10``
+and is intentionally omitted here: no model on this branch declares ``get_rights``, so
+that layer would deny every relation-crossing column and break all exports.
+
+Function and variable names are kept identical to ``develop`` so a later reconciliation
+with the full module is trivial. ``is_secret_key`` and ``SECRET_KEY_HINTS`` are inlined
+from ``core.mutation_log_secrets`` (absent on this branch); keep the hint list identical.
+
+Which rights an action on a model requires - declared once, on the model.
 
 Round 1 gave every model one definition of *which rows* a user may see:
 ``Model.get_queryset(queryset, user)``, reached from GraphQL through
@@ -42,6 +65,7 @@ continues to its scope parent.
 """
 
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +152,12 @@ def has_model_right(user, model, action):
         return False
     return user.has_perms(rights)
 
+# --- secret field names (inlined from develop's core.mutation_log_secrets) ------------
+#
+# Matched lowercased, by substring: `password`, `old_password`, `newPassword` and
+# `user_password` are all covered by "password". The list is deliberately broad - a false
+# positive only drops a column from an export, it never leaks one.
+
 
 # --- client-supplied export/dedup field paths (OP-3353, CVE-2026-82491) ---------------
 #
@@ -147,8 +177,6 @@ def has_model_right(user, model, action):
 #
 # ``is_secret_key`` / ``SECRET_KEY_HINTS`` are inlined from develop's
 # ``core.mutation_log_secrets`` (absent on this branch); keep the hint list identical.
-
-import re
 
 # Matched lowercased, by substring: `password`, `old_password`, `newPassword` and
 # `user_password` are all covered by "password". The list is deliberately broad - a false
@@ -175,8 +203,11 @@ def is_secret_key(key):
     return any(hint in lowered for hint in SECRET_KEY_HINTS)
 
 
+# --- client-supplied field paths ------------------------------------------------------
+
 FIELD_PATH_INVALID = "invalid"
 FIELD_PATH_SECRET = "secret"
+FIELD_PATH_UNAUTHORIZED = "unauthorized"
 
 _JSON_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -250,6 +281,28 @@ def field_path_relations(model, path):
     return crossed
 
 
+def field_path_refusal(user, model, path):
+    """
+    Why `user` may not read `path` from rows of `model`, or None when it may.
+
+    `FIELD_PATH_INVALID` / `FIELD_PATH_SECRET`: see `field_path_relations`.
+    `FIELD_PATH_UNAUTHORIZED`: a crossed relation leads to a model whose ``query`` right
+    the user does not hold, or which declares none (`has_model_right` fails closed).
+    The root model itself is not checked: its rows are scoped by the caller.
+    """
+    try:
+        crossed = field_path_relations(model, path)
+    except FieldPathRefused as refused:
+        return refused.reason
+    for related_model in crossed:
+        if not has_model_right(user, related_model, "query"):
+            return FIELD_PATH_UNAUTHORIZED
+    return None
+
+def authorized_field_path(user, model, path):
+    """Whether `user` may read the ``__``-separated `path` from rows of `model`."""
+    return field_path_refusal(user, model, path) is None
+
 def refuse_unsafe_field_paths(model, paths):
     """
     The `paths` that may be read from rows of `model`, in request order.
@@ -272,6 +325,28 @@ def refuse_unsafe_field_paths(model, paths):
             )
         else:
             allowed.append(path)
+    if paths and not allowed:
+        raise PermissionError("None of the requested columns may be read")
+    return allowed
+
+def authorized_field_paths(user, model, paths):
+    """
+    The `paths` `user` may read from rows of `model`, in request order.
+
+    Each refused path is dropped and logged. When paths were requested and none is
+    left, PermissionError: a caller passing an empty list to ``values_list()`` would get
+    every column of the model instead.
+    """
+    allowed = []
+    for path in paths:
+        refusal = field_path_refusal(user, model, path)
+        if refusal is None:
+            allowed.append(path)
+        else:
+            logger.warning(
+                "%s: field path %r refused (%s) for user %s",
+                _model_label(model), path, refusal, getattr(user, "id", None),
+            )
     if paths and not allowed:
         raise PermissionError("None of the requested columns may be read")
     return allowed

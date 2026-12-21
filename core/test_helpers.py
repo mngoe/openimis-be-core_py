@@ -1,5 +1,13 @@
-from core.models import Officer, InteractiveUser, User, TechnicalUser, filter_validity
-from core.models import Role, RoleRight, UserBusinessAccess, Language
+from core.models import (
+    Officer,
+    InteractiveUser,
+    User,
+    TechnicalUser,
+    filter_validity,
+    Role,
+    RoleRight,
+    UserBusinessAccess
+)
 from core.utils import collect_all_gql_permissions, set_current_user  # noqa: F401 (dev-csu)
 from django.core.cache import cache
 import datetime
@@ -9,6 +17,7 @@ from core.services import create_or_update_user_roles
 from location.models import Location
 from  uuid import uuid4
 import json
+from functools import lru_cache
 
 def create_test_officer(valid=True, custom_props={}, villages = []):
 
@@ -92,25 +101,8 @@ def create_imis_admin_role():
     """Same name as the 26.10 helper; the administrator role is found or created."""
     return get_or_create_test_admin_role()
 
-
-def resolve_perm_right_ids(perm_names):
-    """The integer right ids behind permission names as declared in the modules' DEFAULT_CFG."""
-    from core.utils import collect_all_gql_permissions
-
-    flat_perms = {}
-    for app_perms in collect_all_gql_permissions().values():
-        flat_perms.update(app_perms)
-    right_ids = set()
-    for perm_name in perm_names:
-        if perm_name not in flat_perms:
-            raise Exception(f"Permission {perm_name} not found")
-        right_ids.update(int(pid) for pid in flat_perms[perm_name])
-    return sorted(right_ids)
-
-
 def _sync_role_rights(role, right_ids):
     """Make the role's global rights (uba=False) exactly `right_ids`; its UBA rights are left alone."""
-    from django.core.cache import cache
 
     current = RoleRight.objects.filter(role=role, uba=False, validity_to__isnull=True)
     if set(current.values_list("right_id", flat=True)) == set(right_ids):
@@ -329,6 +321,32 @@ def compare_dicts(dict1, dict2):
 def AssertMutation(test_obj,mutation_uuid, token ):
     return openIMISGraphQLTestCase().get_mutation_result(mutation_uuid, token)
 
+def resolve_perm_right_ids(perm_names):
+    """Resolve DEFAULT_CFG permission names to integer right IDs."""
+    permissions_dict = collect_all_gql_permissions()
+    flat_perms = {}
+    for app_perms in permissions_dict.values():
+        for perm_name, perm_ids in app_perms.items():
+            flat_perms[perm_name] = perm_ids
+
+    right_ids = []
+    for perm_name in perm_names:
+        if perm_name not in flat_perms:
+            raise Exception(f"Permission {perm_name} not found")
+        right_ids.extend(int(pid) for pid in flat_perms[perm_name])
+    return list(set(right_ids))
+
+def _sync_role_rights(role, right_ids):
+    """Make the role's global rights (uba=False) exactly `right_ids`; its UBA rights are left alone."""
+
+    current = RoleRight.objects.filter(role=role, uba=False, validity_to__isnull=True)
+    if set(current.values_list("right_id", flat=True)) == set(right_ids):
+        return
+    current.delete()
+    for right_id in right_ids:
+        RoleRight.objects.create(role=role, right_id=right_id, uba=False, audit_user_id=-1)
+    # the rights of a user are cached
+    cache.clear()
 
 # ---------------------------------------------------------------------------------------
 # Security parity helpers (ported/adapted from the openimis-dev-tools reference:
@@ -369,7 +387,6 @@ def create_right_only_user(username, rights, district_ids=(), uba_rights=None, c
     """A NON-superuser holding exactly `rights` (right ids) in the global bag and assigned
     to `district_ids`. Mirrors the reference `create_right_only_user`."""
     from core.services.userServices import create_or_update_user_districts
-    from django.core.cache import cache
     role = create_test_role(name=f"SP role {username}", rights=list(rights or []),
                             uba_rights=uba_rights)
     user = create_test_interactive_user(username=username, roles=[role.id],
@@ -491,7 +508,6 @@ def create_clerk_role():
     ]
     # Cameroon does not declare every right of openIMIS core (insuree_inquire...): only
     # the ones the installed modules declare are given
-    from core.utils import collect_all_gql_permissions
     declared = set()
     for app_perms in collect_all_gql_permissions().values():
         declared.update(app_perms)
