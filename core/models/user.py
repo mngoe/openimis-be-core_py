@@ -112,6 +112,7 @@ class TechnicalUser(AbstractBaseUser):
 
 
 class Role(VersionedModel):
+    IMIS_ADMINISTRATOR = 64
     id = models.AutoField(db_column='RoleID', primary_key=True)
     uuid = models.CharField(db_column='RoleUUID', max_length=36, default=uuid.uuid4, unique=True)
     name = models.CharField(db_column='RoleName', max_length=50)
