@@ -18,6 +18,7 @@ from django.core.exceptions import PermissionDenied, FieldDoesNotExist
 from django.core.files.storage import default_storage
 from django.core.cache import caches
 import threading
+from functools import lru_cache
 
 logger = logging.getLogger(__file__)
 
@@ -704,3 +705,40 @@ class ConfigUtilMixin:
 
 def get_cache_key(model, id):
     return f"cs_{model.__name__}_{id}"
+
+@lru_cache(maxsize=1)
+def collect_all_gql_permissions():
+    excluded_apps = [
+        "health_check.cache",
+        "health_check",
+        "health_check.db",
+        "test_without_migrations",
+        "rules",
+        "graphene_django",
+        "rest_framework",
+        "health_check.storage",
+        "channels",
+        "graphql_jwt.refresh_token.apps.RefreshTokenConfig",
+    ]
+
+    from django.apps import apps as django_apps
+
+    permissions_dict = {}
+    for app_config in django_apps.get_app_configs():
+        app = app_config.name
+        if app.startswith("django") or app in excluded_apps:
+            continue
+        app_perms = {}
+        for attr in dir(app_config):
+            if not attr.endswith("_perms"):
+                continue
+            try:
+                value = getattr(app_config, attr)
+            except Exception:
+                continue
+            if isinstance(value, (list, tuple)):
+                app_perms[attr] = [str(perm) for perm in value]
+        if app_perms:
+            permissions_dict[app] = app_perms
+
+    return permissions_dict
