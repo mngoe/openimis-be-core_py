@@ -44,7 +44,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.RunPython(remove_duplicate_role_rights),
+        # migrations.RunPython(remove_duplicate_role_rights),
         # The column may already exist: core.migration_guards adds it before any
         # migration runs, as other modules' right migrations need it earlier.
         migrations.SeparateDatabaseAndState(
